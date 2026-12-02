@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Forms;
@@ -57,10 +58,13 @@ internal class WindowThumbnailPreview : Form
 
     private readonly IReadOnlyList<Inspector.WindowState> _sources;
     private readonly List<IntPtr> _thumbnails = [];
+    private readonly List<Inspector.WindowState> _thumbnailSources = [];
     private readonly List<Size> _sourceSizes = [];
     private readonly List<Rectangle> _destinations = [];
     private readonly bool _requireFse;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    private readonly System.Windows.Forms.Timer _cursorTimer = new() { Interval = 40 };
+    private readonly CursorGlyph _cursorMirror = new();
     private readonly Label _heading;
     private readonly Label _status = new();
     private readonly Button _fullScreenButton;
@@ -179,6 +183,9 @@ internal class WindowThumbnailPreview : Form
             Close();
         };
         Controls.AddRange([_heading, _status, _fullScreenButton, _backButton, _exitButton, _closeButton]);
+        _cursorMirror.Visible = false;
+        Controls.Add(_cursorMirror);
+        Controls.SetChildIndex(_cursorMirror, 0);
 
         _logPath = Store.NewSessionPath("preview");
         AppendLog(new
@@ -210,7 +217,9 @@ internal class WindowThumbnailPreview : Form
         };
         _timer.Tick += (_, _) => SampleState(monitorNumber);
         _chromeTimer.Tick += (_, _) => UpdateChromeHover(PointToClient(Cursor.Position));
+        _cursorTimer.Tick += (_, _) => UpdateCursorMirror();
         Shown += (_, _) => _chromeTimer.Start();
+        Shown += (_, _) => _cursorTimer.Start();
         FormClosed += (_, _) => Cleanup();
     }
 
@@ -272,6 +281,45 @@ internal class WindowThumbnailPreview : Form
             button.Visible = visible;
     }
 
+    // DWM thumbnails never include the live cursor. Draw a synthetic pointer at the
+    // source-relative cursor position so a mirrored window (for example scrcpy) keeps
+    // the same feel as the real one. Visual only: it never forwards input.
+    private void UpdateCursorMirror()
+    {
+        if (_thumbnails.Count == 0 || _thumbnailSources.Count != _thumbnails.Count)
+        {
+            _cursorMirror.Visible = false;
+            return;
+        }
+
+        _cursorMirror.SetScale(_uiScale);
+        Point cursor = Cursor.Position;
+        int count = Math.Min(_thumbnails.Count, _thumbnailSources.Count);
+        for (int i = 0; i < count; i++)
+        {
+            IntPtr hwnd = Inspector.ParseHwnd(_thumbnailSources[i].Hwnd);
+            Point origin = Point.Empty;
+            if (!Native.ClientToScreen(hwnd, ref origin)) continue;
+
+            Size size = _sourceSizes[i];
+            int relativeX = cursor.X - origin.X;
+            int relativeY = cursor.Y - origin.Y;
+            if (size.Width <= 0 || size.Height <= 0 ||
+                relativeX < 0 || relativeY < 0 || relativeX >= size.Width || relativeY >= size.Height)
+                continue;
+
+            Rectangle destination = _destinations[i];
+            int x = destination.Left + (int)((long)relativeX * destination.Width / size.Width);
+            int y = destination.Top + (int)((long)relativeY * destination.Height / size.Height);
+            var location = new Point(x, y);
+            if (_cursorMirror.Location != location) _cursorMirror.Location = location;
+            if (!_cursorMirror.Visible) _cursorMirror.Visible = true;
+            return;
+        }
+
+        if (_cursorMirror.Visible) _cursorMirror.Visible = false;
+    }
+
     private void RegisterThumbnails(int monitorNumber)
     {
         var cells = CreateCells(_sources.Count, ClientSize.Width, ClientSize.Height);
@@ -319,6 +367,7 @@ internal class WindowThumbnailPreview : Form
             }
 
             _thumbnails.Add(thumbnail);
+            _thumbnailSources.Add(source);
             _sourceSizes.Add(sourceSize);
             _destinations.Add(Rectangle.FromLTRB(fitted.Left, fitted.Top, fitted.Right, fitted.Bottom));
             int sourceGet = DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int sourceCloak, sizeof(int));
@@ -414,10 +463,13 @@ internal class WindowThumbnailPreview : Form
     {
         _timer.Stop();
         _timer.Dispose();
+        _cursorTimer.Stop();
+        _cursorTimer.Dispose();
         _chromeTimer.Stop();
         _chromeTimer.Dispose();
         foreach (IntPtr thumbnail in _thumbnails) DwmUnregisterThumbnail(thumbnail);
         _thumbnails.Clear();
+        _thumbnailSources.Clear();
     }
 
     private void AppendLog(object record) =>
@@ -497,3 +549,70 @@ internal class WindowThumbnailPreview : Form
         return DwmRect.FromLtrb(left, top, left + width, top + height);
     }
 }
+
+internal sealed class CursorGlyph : Control
+{
+    private static readonly PointF[] ArrowShape =
+    [
+        new(0f, 0f), new(0f, 16f), new(4f, 12f), new(7f, 20f), new(9.5f, 19f), new(6.5f, 11f), new(11f, 11f)
+    ];
+
+    private float _scale = 1f;
+    private Region? _shape;
+
+    internal CursorGlyph()
+    {
+        SetStyle(
+            ControlStyles.UserPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.AllPaintingInWmPaint,
+            true);
+        TabStop = false;
+        Enabled = false;
+        BackColor = Color.White;
+        ApplyShape();
+    }
+
+    internal void SetScale(float value)
+    {
+        float scale = Math.Max(1f, value);
+        if (Math.Abs(scale - _scale) < 0.01f) return;
+        _scale = scale;
+        ApplyShape();
+    }
+
+    private GraphicsPath BuildPath()
+    {
+        var points = new PointF[ArrowShape.Length];
+        for (int i = 0; i < ArrowShape.Length; i++)
+            points[i] = new PointF(ArrowShape[i].X * _scale, ArrowShape[i].Y * _scale);
+        var path = new GraphicsPath();
+        path.AddPolygon(points);
+        return path;
+    }
+
+    private void ApplyShape()
+    {
+        Size = new Size(
+            Math.Max(1, (int)Math.Ceiling(12 * _scale)),
+            Math.Max(1, (int)Math.Ceiling(21 * _scale)));
+
+        using var path = BuildPath();
+        var region = new Region(path);
+        var previous = _shape;
+        _shape = region;
+        Region = region;
+        previous?.Dispose();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var path = BuildPath();
+        using var fill = new SolidBrush(Color.White);
+        using var outline = new Pen(Color.Black, Math.Max(1f, _scale));
+        e.Graphics.FillPath(fill, path);
+        e.Graphics.DrawPath(outline, path);
+    }
+}
+

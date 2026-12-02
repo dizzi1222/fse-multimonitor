@@ -80,6 +80,7 @@ internal sealed class WindowPicker : Form
     private readonly Button _updateButton;
     private readonly System.Windows.Forms.Timer _fseTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _centerTimer = new() { Interval = 400 };
+    private readonly System.Windows.Forms.Timer _autoRefreshTimer = new() { Interval = 400 };
     private readonly List<(IntPtr Thumbnail, string Hwnd)> _gridThumbnails = [];
     private Rectangle _previewBounds;
     private float _layoutScale = 1f;
@@ -89,6 +90,9 @@ internal sealed class WindowPicker : Form
     private bool _previewOpen;
     private bool _refreshing;
     private int _fseInactiveTicks;
+    private IntPtr _lastForeground;
+    private DateTime _autoRefreshAt = DateTime.MinValue;
+    private int _autoRefreshAttempts;
     private UpdateInfo? _pendingUpdate;
 
     internal WindowPicker()
@@ -236,7 +240,9 @@ internal sealed class WindowPicker : Form
             ApplyScaledLayout();
             CenterOnSelectedMonitor();
             RefreshWindows();
+            _lastForeground = Native.GetForegroundWindow();
             _fseTimer.Start();
+            _autoRefreshTimer.Start();
             _centerTimer.Start();
         };
         _centerTimer.Tick += (_, _) =>
@@ -265,10 +271,12 @@ internal sealed class WindowPicker : Form
             }
             if (++_fseInactiveTicks >= 3) Close();
         };
+        _autoRefreshTimer.Tick += (_, _) => PollForeground();
         FormClosed += (_, _) =>
         {
             _fseTimer.Dispose();
             _centerTimer.Dispose();
+            _autoRefreshTimer.Dispose();
             UnregisterGrid();
         };
     }
@@ -325,7 +333,7 @@ internal sealed class WindowPicker : Form
         Location = new Point(bounds.Left + (bounds.Width - Width) / 2, bounds.Top + (bounds.Height - Height) / 2);
     }
 
-    private void RefreshWindows()
+    private void RefreshWindows(bool preserveSelection = true)
     {
         if (!FseActive())
         {
@@ -344,12 +352,30 @@ internal sealed class WindowPicker : Form
             .Select(window => new WindowChoice(window))
             .ToArray();
 
+        var checkedHwnds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (preserveSelection)
+            foreach (WindowChoice item in _windows.CheckedItems)
+                checkedHwnds.Add(item.State.Hwnd);
+        string? selectedHwnd = preserveSelection && _windows.SelectedItem is WindowChoice current
+            ? current.State.Hwnd
+            : null;
+
+        int selectedIndex = 0;
         _refreshing = true;
         _windows.BeginUpdate();
         try
         {
             _windows.Items.Clear();
-            foreach (var choice in choices) _windows.Items.Add(choice);
+            for (int i = 0; i < choices.Length; i++)
+            {
+                _windows.Items.Add(choices[i]);
+                if (checkedHwnds.Contains(choices[i].State.Hwnd))
+                    _windows.SetItemChecked(i, true);
+                if (selectedHwnd is not null &&
+                    StringComparer.OrdinalIgnoreCase.Equals(choices[i].State.Hwnd, selectedHwnd))
+                    selectedIndex = i;
+            }
+            _windows.SelectedIndex = choices.Length > 0 ? selectedIndex : -1;
         }
         finally
         {
@@ -357,11 +383,55 @@ internal sealed class WindowPicker : Form
             _refreshing = false;
         }
 
-        _page = 0;
+        _page = _windows.SelectedIndex >= 0 ? _windows.SelectedIndex / PreviewPageSize : 0;
         UpdatePreviewGrid();
-        if (_windows.Items.Count > 0) _windows.SelectedIndex = 0;
 
-        _status.Text = $"Xbox Mode activo · {Screen.AllScreens.Length} monitores · {choices.Length} ventanas · las marcadas con “oculta por Xbox Mode” se muestran como miniatura DWM.";
+        _status.Text = $"Xbox Mode activo · {Screen.AllScreens.Length} monitores · {choices.Length} ventanas · se actualiza al cambiar de app · las marcadas con “oculta por Xbox Mode” se muestran como miniatura DWM.";
+    }
+
+    private void PollForeground()
+    {
+        if (_previewOpen || !IsHandleCreated) return;
+
+        IntPtr foreground = Native.GetForegroundWindow();
+        if (foreground != _lastForeground)
+        {
+            _lastForeground = foreground;
+            _autoRefreshAttempts = 0;
+            if (foreground == IntPtr.Zero || IsOwnWindow(foreground)) return;
+            // Let the new app finish creating/raising its window before scanning.
+            _autoRefreshAt = DateTime.UtcNow.AddMilliseconds(600);
+        }
+
+        if (_autoRefreshAt == DateTime.MinValue || DateTime.UtcNow < _autoRefreshAt) return;
+        _autoRefreshAt = DateTime.MinValue;
+
+        if (IsForegroundListed())
+        {
+            _autoRefreshAttempts = 0;
+            return;
+        }
+
+        RefreshWindows();
+        if (++_autoRefreshAttempts <= 4 && !IsForegroundListed())
+            _autoRefreshAt = DateTime.UtcNow.AddMilliseconds(800);
+        else
+            _autoRefreshAttempts = 0;
+    }
+
+    private bool IsForegroundListed()
+    {
+        string hwnd = Inspector.Hwnd(Native.GetForegroundWindow());
+        foreach (WindowChoice choice in _windows.Items)
+            if (StringComparer.OrdinalIgnoreCase.Equals(choice.State.Hwnd, hwnd))
+                return true;
+        return false;
+    }
+
+    private static bool IsOwnWindow(IntPtr hwnd)
+    {
+        Native.GetWindowThreadProcessId(hwnd, out uint processId);
+        return processId == (uint)Environment.ProcessId;
     }
 
     private void OnWindowSelected()
