@@ -179,14 +179,15 @@ internal static class Program
             return 2;
         }
 
-        int monitorNumber = 2;
+        int? monitorOverride = null;
         var hwndArguments = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
             if (StringComparer.OrdinalIgnoreCase.Equals(args[i], "--monitor"))
             {
-                if (++i >= args.Length || !int.TryParse(args[i], out monitorNumber))
+                if (++i >= args.Length || !int.TryParse(args[i], out int parsedMonitor))
                     throw new ArgumentException("--monitor requires a 1-based monitor number.");
+                monitorOverride = parsedMonitor;
             }
             else if (args[i].StartsWith("--", StringComparison.Ordinal))
             {
@@ -194,6 +195,13 @@ internal static class Program
             }
             else hwndArguments.Add(args[i]);
         }
+
+        var orderedScreens = Screen.AllScreens
+            .OrderBy(screen => screen.Bounds.Left)
+            .ThenBy(screen => screen.Bounds.Top)
+            .ToArray();
+        int monitorNumber = monitorOverride ?? (Array.FindIndex(orderedScreens, screen => !screen.Primary) + 1);
+        if (monitorNumber < 1) monitorNumber = 1;
 
         if (hwndArguments.Count is < 1 or > 4)
             throw new ArgumentException("Preview one to four window handles at a time.");

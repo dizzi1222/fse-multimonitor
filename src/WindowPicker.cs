@@ -100,13 +100,16 @@ internal sealed class WindowPicker : Form
             .ToArray();
         if (screens.Length < 2)
             throw new InvalidOperationException("Window selection requires two active monitors.");
+        int defaultIndex = Array.FindIndex(screens, choice => !choice.Screen.Primary);
+        if (defaultIndex < 0) defaultIndex = 0;
+        var defaultScreen = screens[defaultIndex];
 
         Text = "FSE MultiMonitor — Selector de ventanas";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        Location = new Point(screens[1].Screen.WorkingArea.Left + 100, screens[1].Screen.WorkingArea.Top + 100);
+        Location = new Point(defaultScreen.Screen.WorkingArea.Left + 100, defaultScreen.Screen.WorkingArea.Top + 100);
         ClientSize = new Size(1040, 600);
         BackColor = Color.FromArgb(16, 22, 30);
         ForeColor = Color.White;
@@ -166,7 +169,7 @@ internal sealed class WindowPicker : Form
         _monitors.BackColor = Color.FromArgb(28, 38, 50);
         _monitors.ForeColor = Color.White;
         _monitors.Items.AddRange(screens.Cast<object>().ToArray());
-        _monitors.SelectedIndex = Math.Min(1, screens.Length - 1);
+        _monitors.SelectedIndex = defaultIndex;
         _monitors.SelectedIndexChanged += (_, _) => CenterOnSelectedMonitor();
 
         var refresh = MakeButton("Actualizar", 470, 544, 96);
